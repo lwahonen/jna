@@ -47,6 +47,9 @@ public class NativeLibraryInMemoryTest extends TestCase implements Paths {
     public interface Kernel32 extends Library {
         Pointer GetCurrentProcess();
         int GetModuleFileNameW(Pointer hModule, char[] lpFilename, int nSize);
+        Pointer GetModuleHandleW(WString name);
+        Pointer LoadLibraryW(WString name);
+        boolean FreeLibrary(Pointer hModule);
     }
 
     public interface Psapi extends Library {
@@ -59,11 +62,10 @@ public class NativeLibraryInMemoryTest extends TestCase implements Paths {
 
     /**
      * MemoryModulePP registers an in-memory module in the loader's module
-     * lists by the name carried by the anchor, so tools see it and a second
-     * load of the same image is recognised. It deliberately stays out of
-     * ntdll's name hash table (see RtlInsertMemoryTableEntry in LdrEntry.cpp),
-     * which is why this works by handle and enumeration, and
-     * GetModuleHandle(MODULE_NAME) does not.
+     * lists and in ntdll's name hash table, under the name carried by the
+     * anchor: tools see it, GetModuleHandle and LoadLibrary find it, and a
+     * second load of the same image is recognised. This is the same fact seen
+     * through the module list.
      */
     private static boolean isModuleLoaded(Psapi psapi) {
         Pointer process = Native.load("kernel32", Kernel32.class).GetCurrentProcess();
@@ -135,8 +137,15 @@ public class NativeLibraryInMemoryTest extends TestCase implements Paths {
 
         Psapi psapi = psapi();
         assertTrue("In-memory module should be in the loader's module lists", isModuleLoaded(psapi));
+        // Published by name as well, so the loader's own lookup finds it
+        Kernel32 kernel32 = Native.load("kernel32", Kernel32.class);
+        Pointer byName = kernel32.GetModuleHandleW(new WString(MODULE_NAME));
+        assertNotNull("GetModuleHandle should find the in-memory module by name", byName);
+        assertEquals(MODULE_PATH, moduleFileName(psapi, byName));
         lib.close();
         assertFalse("In-memory module should be unloaded when the library is closed", isModuleLoaded(psapi));
+        assertNull("An unloaded module should be gone from the name table too",
+                   kernel32.GetModuleHandleW(new WString(MODULE_NAME)));
     }
 
     public void testRegisteredByNameAndReferenceCounted() throws Exception {
@@ -147,6 +156,16 @@ public class NativeLibraryInMemoryTest extends TestCase implements Paths {
         // Registered under the name carried by the anchor: a path of its own
         // rather than the placeholder's
         assertEquals(MODULE_PATH, moduleFileName(psapi, new Pointer(first)));
+
+        // The ordinary loader finds it by that name too, and the entry is pinned:
+        // LoadLibrary hands out this module and FreeLibrary leaves it alone, so
+        // only the last in-memory load takes it down
+        Kernel32 kernel32 = Native.load("kernel32", Kernel32.class);
+        Pointer byName = kernel32.LoadLibraryW(new WString(MODULE_NAME));
+        assertEquals("LoadLibrary by name should resolve to the in-memory module", first,
+                     Pointer.nativeValue(byName));
+        assertTrue(kernel32.FreeLibrary(byName));
+        assertTrue("FreeLibrary on a name lookup must not unload the module", isModuleLoaded(psapi));
 
         // The same image again is a second buffer and placeholder, resolved to
         // the already loaded module
