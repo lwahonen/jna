@@ -1,0 +1,3 @@
+[submodule "native/MemoryModulePP"]
+	path = native/MemoryModulePP
+	url = git@github.com:diktamen/MemoryModulePP.git

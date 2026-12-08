@@ -60,6 +60,7 @@ import com.sun.jna.Structure.FFIType;
 
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Stream;
 
 /** Provides generation of invocation plumbing for a defined native
@@ -114,6 +115,7 @@ public final class Native implements Version {
     private static Object unsafe;
     private static Method allocateMemoryMethod;
     private static Method copyMemoryMethod;
+    private static Method freeMemoryMethod;
     private static long arrayByteBaseOffset;
 
     static {
@@ -364,6 +366,8 @@ public final class Native implements Version {
         (e.g. Memory) which may still need use of the library before shutdown.
      */
     static boolean deleteLibrary(File lib) {
+        releaseInMemoryLibrary(lib);
+
         if (lib.delete()) {
             return true;
         }
@@ -1101,7 +1105,11 @@ public final class Native implements Version {
                 mappedName = "libjnidispatch.a";
             }
             String libName = "/com/sun/jna/" + Platform.RESOURCE_PREFIX + "/" + mappedName;
-            File lib = extractFromResourcePath(libName, Native.class.getClassLoader());
+            // Never in-memory: the in-memory loader (MemoryModulePP) is part of
+            // jnidispatch itself, so this one library has to come from a real
+            // file. This is the single place that restricts it; once the JVM can
+            // load jnidispatch from memory, this is the line to change.
+            File lib = extractFromResourcePath(libName, Native.class.getClassLoader(), false);
             if (lib == null) {
                 throw new UnsatisfiedLinkError("Could not find JNA native support");
             }
@@ -1128,7 +1136,76 @@ public final class Native implements Version {
 
     /** Identify temporary files unpacked from classpath jar files. */
     static boolean isUnpacked(File file) {
-        return file.getName().startsWith(JNA_TMPLIB_PREFIX) || file.getName().startsWith("INMEMORYANCHOR_");
+        return file.getName().startsWith(JNA_TMPLIB_PREFIX) || isInMemoryLibraryFile(file);
+    }
+
+    /**
+     * Name prefix of the placeholder that stands in for a library loaded from
+     * memory, see {@link #doInMemoryLibrary}. The rest of the name is read by
+     * the native side (and anything else that resolves such names), so its
+     * format is part of the contract:
+     * <pre>
+     *   INMEMORYANCHOR_&lt;address&gt;.txt          no module name
+     *   INMEMORYANCHOR_&lt;address&gt;.&lt;name&gt;.txt   registered under &lt;name&gt;
+     * </pre>
+     * with the address of the image in native memory, in decimal.
+     */
+    private static final String IN_MEMORY_LIBRARY_PREFIX = "INMEMORYANCHOR_";
+
+    /** Set from JNI_OnLoad when jnidispatch includes MemoryModulePP. */
+    private static boolean inMemoryLibraryLoadingSupported;
+
+    /** Images allocated by {@link #doInMemoryLibrary} that have not been
+     * released yet, by address; keeps {@link #releaseInMemoryLibrary} from
+     * freeing one twice. */
+    private static final Set<Long> inMemoryLibraryImages = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Whether this build of the JNA native library can load native libraries
+     * from memory rather than from a file on disk, which is what the system
+     * property <code>jna.inmemorylibraries</code> asks for. True for the
+     * Windows x64 and arm64 builds of jnidispatch, which include
+     * MemoryModulePP; false everywhere else, in which case the property is
+     * ignored and libraries are extracted to disk. The JNA native library
+     * itself always has to be loaded from a file.
+     */
+    public static boolean isInMemoryLibraryLoadingSupported() {
+        return inMemoryLibraryLoadingSupported;
+    }
+
+    static boolean isInMemoryLibraryFile(File file) {
+        return file.getName().startsWith(IN_MEMORY_LIBRARY_PREFIX);
+    }
+
+    /**
+     * Release the native memory an in-memory library was copied into. The
+     * image is copied once more when it is mapped, so the memory is only
+     * needed for the duration of the load, whether that succeeded or not; it
+     * is therefore released as soon as the placeholder is deleted. Anything
+     * but a placeholder created here, or one already released, is ignored.
+     */
+    private static void releaseInMemoryLibrary(File file) {
+        if (!isInMemoryLibraryFile(file)) {
+            return;
+        }
+        String name = file.getName().substring(IN_MEMORY_LIBRARY_PREFIX.length());
+        int end = name.indexOf('.');
+        long address;
+        try {
+            address = Long.parseUnsignedLong(end < 0 ? name : name.substring(0, end));
+        }
+        catch (NumberFormatException e) {
+            return;
+        }
+        if (unsafe == null || !inMemoryLibraryImages.remove(address)) {
+            return;
+        }
+        try {
+            freeMemoryMethod.invoke(unsafe, address);
+        }
+        catch (Exception e) {
+            LOG.log(Level.WARNING, "Failed to release in-memory library image at " + Long.toUnsignedString(address), e);
+        }
     }
 
     /** Attempt to extract a native library from the current resource path,
@@ -1159,9 +1236,27 @@ public final class Native implements Version {
      * @throws IOException if resource not found
      */
     public static File extractFromResourcePath(String name, ClassLoader loader) throws IOException {
+        // jna.alwaysinmemory predates jna.inmemorylibraries and meant the same
+        // thing with the file: URL shortcut bypassed, which the latter implies.
+        return extractFromResourcePath(name, loader,
+                                       Boolean.getBoolean("jna.inmemorylibraries")
+                                       || Boolean.getBoolean("jna.alwaysinmemory"));
+    }
+
+    /**
+     * @param inMemory whether to keep the library in native memory instead of
+     * writing it to a file, see {@link #doInMemoryLibrary}; ignored unless
+     * {@link #isInMemoryLibraryLoadingSupported()}
+     */
+    private static File extractFromResourcePath(String name, ClassLoader loader, boolean inMemory) throws IOException {
 
         final Level DEBUG = (DEBUG_LOAD
             || (DEBUG_JNA_LOAD && name.contains("jnidispatch"))) ? Level.INFO : Level.FINE;
+        if (inMemory && !inMemoryLibraryLoadingSupported) {
+            LOG.log(Level.WARNING, "In-memory library loading was requested (jna.inmemorylibraries), but this "
+                                   + "JNA native library does not support it; extracting {0} to disk instead", name);
+            inMemory = false;
+        }
         if (loader == null) {
             loader = Thread.currentThread().getContextClassLoader();
             // Context class loader is not guaranteed to be set
@@ -1218,8 +1313,7 @@ public final class Native implements Version {
         // Without this an exploded classpath directory (IDEA run, dev.debug.connect)
         // never reached the jna.inmemorylibraries check below.
         if (url.getProtocol().toLowerCase().equals("file")
-                && !Boolean.getBoolean("jna.alwaysinmemory")
-                && !Boolean.getBoolean("jna.inmemorylibraries")) {
+                && !inMemory) {
             lib = fileFromUrl(url);
             LOG.log(DEBUG, "Looking in {0}", lib.getAbsolutePath());
             if (!lib.exists()) {
@@ -1237,7 +1331,7 @@ public final class Native implements Version {
                 return doPermanentExtract(name, loader, resourcePath, is);
             }
 
-            if (Boolean.getBoolean("jna.inmemorylibraries")) {
+            if (inMemory) {
                 return doInMemoryLibrary(name, resourcePath, is);
             }
 
@@ -1401,6 +1495,7 @@ public final class Native implements Version {
                         field.setAccessible(true);
                         Object theUnsafe = field.get(null);
                         allocateMemoryMethod = unsafeClass.getMethod("allocateMemory", long.class);
+                        freeMemoryMethod = unsafeClass.getMethod("freeMemory", long.class);
                         copyMemoryMethod = unsafeClass.getMethod("copyMemory", Object.class, long.class, Object.class, long.class, long.class);
                         arrayByteBaseOffset = unsafeClass.getField("ARRAY_BYTE_BASE_OFFSET").getLong(null);
                         return theUnsafe;
@@ -1439,7 +1534,9 @@ public final class Native implements Version {
         }
     }
 
-    // Write DLL from jars into a memory buffer and return a faux file name
+    // Copy a library from the resource path into native memory and return the
+    // placeholder standing in for it (see IN_MEMORY_LIBRARY_PREFIX); the native
+    // side maps the image from that address when the placeholder is loaded.
     private static File doInMemoryLibrary(String name, String resourcePath, InputStream is) throws IOException {
         LOG.log(DEBUG_JNA_LOAD_LEVEL, "Starting in-memory extract of " + resourcePath);
 
@@ -1473,9 +1570,13 @@ public final class Native implements Version {
         } catch (Exception e) {
             throw new IOException("Failed to allocate native memory", e);
         }
+        inMemoryLibraryImages.add(address);
 
-        String baseName = name.substring(name.lastIndexOf('/') + 1);
-        File temp = new File(dir + "/INMEMORYANCHOR_" + Long.toUnsignedString(address) + "." + baseName + ".txt");
+        // The file name of the resource rather than of "name", which may be an
+        // unmapped library name: the module is registered with the Windows
+        // loader under this name, and GetModuleHandle wants to see the ".dll".
+        String baseName = resourcePath.substring(resourcePath.lastIndexOf('/') + 1);
+        File temp = new File(dir + "/" + IN_MEMORY_LIBRARY_PREFIX + Long.toUnsignedString(address) + "." + baseName + ".txt");
         temp.createNewFile();
         temp.deleteOnExit();
         return temp;

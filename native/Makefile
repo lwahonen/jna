@@ -310,6 +310,33 @@ FFI_CONFIG+= && rm -f include/ffitarget.h && cp $(FFI_SRC)/include/*.h $(FFI_TAR
 FFI_ENV+=LD="$(LD)" CPP="$(CPP)" CXXCPP="$(CPP)"
 EXTRAOBJS+=$(DLLCB)
 
+# In-memory DLL loading: MemoryModulePP is compiled from source and linked
+# statically into jnidispatch, which then maps libraries from memory when
+# handed an in-memory anchor name (see dispatch.c) instead of relying on a
+# LoadLibrary hook. Only for x64/arm64, the two configurations the submodule
+# has. The sources are the native/MemoryModulePP git submodule; MEMORYMODULE_DIR
+# selects another checkout, MEMORYMODULE=false builds without in-memory
+# loading.
+ifneq ($(MEMORYMODULE),false)
+ifneq ($(filter amd64 aarch64,$(ARCH)),)
+MEMORYMODULE_DIR?=MemoryModulePP
+MEMMOD_SRC=$(MEMORYMODULE_DIR)/MemoryModule
+ifeq ($(wildcard $(MEMMOD_SRC)/LoadDllMemoryApi.cpp),)
+$(error MemoryModulePP sources not found in $(MEMMOD_SRC); run "git submodule update --init", set MEMORYMODULE_DIR or pass MEMORYMODULE=false)
+endif
+MEMMOD_BUILD=$(BUILD)/memorymodule
+MEMMOD_LIB=$(MEMMOD_BUILD)/MemoryModule.lib
+MEMMOD_SRCS=$(wildcard $(MEMMOD_SRC)/*.cpp)
+# Must use the same CRT flavour as the rest of jnidispatch (see msvcc.sh)
+ifneq ($(DYNAMIC_LIBFFI),true)
+MEMMOD_CRT=-MT
+else
+MEMMOD_CRT=-MD
+endif
+CDEFINES+=-DHAVE_MEMORYMODULE
+endif
+endif
+
 else
 # Mingw compiler
 LDFLAGS=-o $@ -shared
@@ -534,9 +561,25 @@ $(RSRC): $(BUILD)/jnidispatch.rc $(BUILD)/$(JNA_JNI_VERSION).stamp
 $(BUILD)/$(JNA_JNI_VERSION).stamp:
 	@touch $@
 
-$(LIBRARY): $(JNIDISPATCH_OBJS) $(FFI_LIB)
-	$(LD) $(LDFLAGS) $(JNIDISPATCH_OBJS) $(FFI_LIB) $(LIBS)
+$(LIBRARY): $(JNIDISPATCH_OBJS) $(FFI_LIB) $(MEMMOD_LIB)
+	$(LD) $(LDFLAGS) $(JNIDISPATCH_OBJS) $(FFI_LIB) $(MEMMOD_LIB) $(LIBS)
 	$(STRIP) $@
+
+ifneq ($(MEMMOD_LIB),)
+# _HAS_AUTO_INITIALIZE is deliberately not defined: it would run MmInitialize
+# from jnidispatch's DllMain under the loader lock. Without it the library
+# initializes on the first in-memory load, on an ordinary thread.
+# ReflectiveLoader.c is only needed by the DLL flavour of MemoryModulePP.
+$(MEMMOD_LIB): $(MEMMOD_SRCS) $(wildcard $(MEMMOD_SRC)/*.h)
+	@mkdir -p $(MEMMOD_BUILD)
+	$(RM) $(MEMMOD_BUILD)/*.obj
+# cl targets whatever the environment (vcvarsall) was set up for, like the
+# msvcc.sh wrapper used for the rest of jnidispatch, so no -m64/-marm64 here.
+	cl -nologo -c -MP $(MEMMOD_CRT) -O2 -Oi -Gy -Z7 -W3 -EHsc -GS -sdl -permissive- \
+	  -DNDEBUG -D_LIB -D_MEMORY_MODULE -DUNICODE -D_UNICODE \
+	  -I$(MEMORYMODULE_DIR) -Fo$(MEMMOD_BUILD)/ $(MEMMOD_SRCS)
+	lib -nologo -OUT:$@ $(MEMMOD_BUILD)/*.obj
+endif
 
 $(TESTLIB): $(BUILD)/testlib.o
 	$(LD) $(LDFLAGS) $< $(LIBS)

@@ -53,10 +53,31 @@
  */
 #define DEFAULT_LOAD_OPTS LOAD_WITH_ALTERED_SEARCH_PATH
 #endif
+/* Native.doInMemoryLibrary() hands the loader a placeholder file whose name
+ * carries the address of a DLL image held in native memory:
+ *   INMEMORYANCHOR_<address>.txt          (module gets no name)
+ *   INMEMORYANCHOR_<address>.<name>.txt   (module is registered as <name>)
+ * with <address> in decimal.
+ */
+static int w32_is_memory_anchor(const wchar_t* name);
+static char* w32_memory_anchor_error(const wchar_t* name);
+#ifdef HAVE_MEMORYMODULE
+/* MemoryModulePP is linked statically into jnidispatch (see Makefile). A
+ * library whose name is an in-memory anchor is then mapped from a memory
+ * buffer instead of being loaded from disk, with no LoadLibrary hook
+ * involved. Without MemoryModulePP anchors are still recognised, so that
+ * they fail with a clear message instead of a file-not-found error.
+ */
+static HMODULE w32_load_library(const wchar_t* name, DWORD opts);
+static int w32_free_library(HMODULE handle);
+#define LOAD_LIBRARY(NAME,OPTS) (NAME ? w32_load_library(NAME, OPTS) : GetModuleHandleW(NULL))
+#define FREE_LIBRARY(HANDLE) (((HANDLE)==GetModuleHandleW(NULL) || w32_free_library(HANDLE))?0:-1)
+#else
 #define LOAD_LIBRARY(NAME,OPTS) (NAME ? LoadLibraryExW(NAME, NULL, OPTS) : GetModuleHandleW(NULL))
+#define FREE_LIBRARY(HANDLE) (((HANDLE)==GetModuleHandleW(NULL) || FreeLibrary(HANDLE))?0:-1)
+#endif
 #define LOAD_ERROR() w32_format_error(GetLastError())
 #define STR_ERROR(CODE) w32_format_error(CODE)
-#define FREE_LIBRARY(HANDLE) (((HANDLE)==GetModuleHandleW(NULL) || FreeLibrary(HANDLE))?0:-1)
 #define FIND_ENTRY(HANDLE, NAME) w32_find_entry(env, HANDLE, NAME)
 #else
 #include <dlfcn.h>
@@ -336,6 +357,236 @@ w32_short_name(JNIEnv* env, jstring str) {
     }
   }
   return wstr;
+}
+
+#define MEMORY_ANCHOR L"INMEMORYANCHOR_"
+#define MEMORY_ANCHOR_LEN 15
+
+/* Returns the anchor within the file name part of the path, or NULL */
+static const wchar_t*
+w32_find_memory_anchor(const wchar_t* name) {
+  const wchar_t* base = name;
+  const wchar_t* p;
+  for (p = name; *p; p++) {
+    if (*p == L'\\' || *p == L'/') {
+      base = p + 1;
+    }
+  }
+  return wcsncmp(base, MEMORY_ANCHOR, MEMORY_ANCHOR_LEN) == 0 ? base : NULL;
+}
+
+static int
+w32_is_memory_anchor(const wchar_t* name) {
+  return name != NULL && w32_find_memory_anchor(name) != NULL;
+}
+
+#ifdef HAVE_MEMORYMODULE
+/* for _UI64_MAX and uintptr_t */
+#include <limits.h>
+#include <stdint.h>
+/* Declarations from MemoryModulePP's Loader.h. That header, and the
+ * LoadDllMemoryApi.h wrappers around these two functions, are C++ only, so
+ * the C-linkage exports are declared by hand here instead.
+ */
+extern LONG NTAPI LdrLoadDllMemoryExW(HMODULE* BaseAddress, PVOID* LdrEntry,
+                                      DWORD dwFlags, LPVOID BufferAddress,
+                                      size_t Reserved, LPCWSTR DllName,
+                                      LPCWSTR DllFullName);
+extern LONG NTAPI LdrUnloadDllMemory(HMODULE BaseAddress);
+extern ULONG NTAPI RtlNtStatusToDosError(LONG Status);
+/* LOAD_FLAGS_* from Loader.h */
+#define LOAD_FLAGS_USE_DLL_NAME               0x00040000
+#define LOAD_FLAGS_NOT_FAIL_IF_HANDLE_TLS     0x20000000
+
+/* NTSTATUS of the most recent in-memory load on this thread. Kept for error
+ * reporting, because RtlNtStatusToDosError reduces most of them to a
+ * handful of uninformative Win32 errors. */
+static __declspec(thread) LONG memory_load_status = 0;
+
+/* Mirrors LoadLibraryMemoryExW()/FreeLibraryMemory() in LoadDllMemoryApi.cpp */
+static HMODULE
+w32_load_library_memory(PVOID buffer, LPCWSTR base_name, LPCWSTR full_name, DWORD flags) {
+  HMODULE handle = NULL;
+  LONG status = LdrLoadDllMemoryExW(&handle, NULL, flags, buffer, 0, base_name, full_name);
+  memory_load_status = status;
+  if (status < 0) {
+    SetLastError(RtlNtStatusToDosError(status));
+    return NULL;
+  }
+  return handle;
+}
+
+static BOOL
+w32_free_library_memory(HMODULE handle) {
+  LONG status = LdrUnloadDllMemory(handle);
+  if (status < 0) {
+    SetLastError(RtlNtStatusToDosError(status));
+    return FALSE;
+  }
+  return TRUE;
+}
+
+/* A named module is registered with the Windows loader under this directory,
+ * so GetModuleFileName reports something that looks like a real path.
+ */
+#define MEMORY_MODULE_DIR L"C:\\MemoryModules\\"
+
+/* Handles returned by w32_load_library_memory(); these must be released with
+ * LdrUnloadDllMemory rather than FreeLibrary. A module loaded twice is
+ * reference counted by MemoryModulePP and appears here once per load.
+ */
+static SRWLOCK memory_modules_lock = SRWLOCK_INIT;
+static HMODULE* memory_modules = NULL;
+static size_t memory_modules_count = 0;
+static size_t memory_modules_size = 0;
+
+static HMODULE
+w32_load_library(const wchar_t* name, DWORD opts) {
+  const wchar_t* anchor = w32_find_memory_anchor(name);
+  wchar_t* end = NULL;
+  wchar_t* full_name = NULL;
+  const wchar_t* base_name = NULL;
+  unsigned long long address;
+  DWORD flags = 0;
+  HMODULE handle;
+
+  if (anchor == NULL) {
+    return LoadLibraryExW(name, NULL, opts);
+  }
+
+  /* Neither 0 nor _UI64_MAX (what an overflow yields) can be an image buffer
+   * allocated by Native.doInMemoryLibrary(). */
+  address = _wcstoui64(anchor + MEMORY_ANCHOR_LEN, &end, 10);
+  if (address == 0 || address == _UI64_MAX) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return NULL;
+  }
+
+  if (*end == L'.') {
+    size_t len = wcslen(end + 1);
+    /* strip the placeholder's ".txt"; what remains is the module name */
+    if (len > 4 && _wcsicmp(end + 1 + len - 4, L".txt") == 0) {
+      size_t dir_len = wcslen(MEMORY_MODULE_DIR);
+      len -= 4;
+      full_name = (wchar_t*)malloc(sizeof(wchar_t) * (dir_len + len + 1));
+      if (full_name == NULL) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+      }
+      memcpy(full_name, MEMORY_MODULE_DIR, sizeof(wchar_t) * dir_len);
+      memcpy(full_name + dir_len, end + 1, sizeof(wchar_t) * len);
+      full_name[dir_len + len] = 0;
+      base_name = full_name + dir_len;
+      flags = LOAD_FLAGS_USE_DLL_NAME | LOAD_FLAGS_NOT_FAIL_IF_HANDLE_TLS;
+    }
+  }
+
+  /* LoadLibraryEx options (opts) have no meaning for an in-memory load */
+  handle = w32_load_library_memory((PVOID)(uintptr_t)address, base_name, full_name, flags);
+  if (handle == NULL) {
+    DWORD err = GetLastError();
+    free(full_name);
+    SetLastError(err);
+    return NULL;
+  }
+  free(full_name);
+
+  AcquireSRWLockExclusive(&memory_modules_lock);
+  if (memory_modules_count == memory_modules_size) {
+    size_t size = memory_modules_size ? memory_modules_size * 2 : 16;
+    HMODULE* grown = (HMODULE*)realloc(memory_modules, sizeof(HMODULE) * size);
+    if (grown == NULL) {
+      ReleaseSRWLockExclusive(&memory_modules_lock);
+      w32_free_library_memory(handle);
+      SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+      return NULL;
+    }
+    memory_modules = grown;
+    memory_modules_size = size;
+  }
+  memory_modules[memory_modules_count++] = handle;
+  ReleaseSRWLockExclusive(&memory_modules_lock);
+
+  return handle;
+}
+
+/* Returns non-zero on success, like FreeLibrary */
+static int
+w32_free_library(HMODULE handle) {
+  int in_memory = 0;
+  size_t i;
+
+  AcquireSRWLockExclusive(&memory_modules_lock);
+  for (i = 0; i < memory_modules_count; i++) {
+    if (memory_modules[i] == handle) {
+      memory_modules[i] = memory_modules[--memory_modules_count];
+      in_memory = 1;
+      break;
+    }
+  }
+  ReleaseSRWLockExclusive(&memory_modules_lock);
+
+  return in_memory ? w32_free_library_memory(handle) : FreeLibrary(handle);
+}
+#endif /* HAVE_MEMORYMODULE */
+
+/* The name the module is registered under, UTF-8 in a malloc'd string, or
+ * NULL if the anchor carries none. */
+static char*
+w32_memory_anchor_module_name(const wchar_t* name) {
+  const wchar_t* anchor = w32_find_memory_anchor(name);
+  const wchar_t* start = anchor ? wcschr(anchor, L'.') : NULL;
+  size_t len = start ? wcslen(start + 1) : 0;
+  char* utf8;
+  int size;
+
+  /* strip the placeholder's ".txt"; what remains is the module name */
+  if (len <= 4 || _wcsicmp(start + 1 + len - 4, L".txt") != 0) {
+    return NULL;
+  }
+  len -= 4;
+  size = WideCharToMultiByte(CP_UTF8, 0, start + 1, (int)len, NULL, 0, NULL, NULL);
+  utf8 = (char*)malloc(size + 1);
+  if (utf8 == NULL) {
+    return NULL;
+  }
+  WideCharToMultiByte(CP_UTF8, 0, start + 1, (int)len, utf8, size, NULL, NULL);
+  utf8[size] = 0;
+  return utf8;
+}
+
+/* Error message for a load of an anchor name that failed. Returns a string
+ * that the caller frees. Ordinary libraries get the plain Win32 message
+ * (LOAD_ERROR()); here that alone would say little, as the Win32 error is
+ * only a translation of the NTSTATUS MemoryModulePP returned.
+ */
+static char*
+w32_memory_anchor_error(const wchar_t* name) {
+  char* msg;
+#ifdef HAVE_MEMORYMODULE
+  char* reason = w32_format_error(GET_LAST_ERROR());
+  char* module = w32_memory_anchor_module_name(name);
+  const char* no_module = "In-memory library";
+  size_t size = strlen(reason ? reason : "") + (module ? strlen(module) : strlen(no_module)) + 80;
+  msg = (char*)malloc(size);
+  if (msg != NULL) {
+    snprintf(msg, size, "Failed to load from memory '%s' (NTSTATUS 0x%08lX): %s",
+             module ? module : no_module,
+             (unsigned long)(ULONG)memory_load_status,
+             reason ? reason : "unknown error");
+  }
+  free(module);
+  free(reason);
+#else
+  const char* unsupported =
+    "In-memory library loading is not supported by this build of jnidispatch "
+    "(built without MemoryModulePP)";
+  msg = (char*)malloc(strlen(unsupported) + 1);
+  if (msg != NULL) {
+    strcpy(msg, unsupported);
+  }
+#endif
+  return msg;
 }
 
 static HANDLE
@@ -2271,13 +2522,25 @@ Java_com_sun_jna_Native_open(JNIEnv *env, jclass UNUSED(cls), jstring lib, jint 
 
     handle = (void *)LOAD_LIBRARY(libname, flags);
 #if defined(_WIN32)
-    /** Reattempt lookup using the short name version */
-    if (!handle) {
+    /** Reattempt lookup using the short name version. Pointless for an
+     * in-memory load, where it would only replace the real error with the one
+     * from trying to load the placeholder file.
+     */
+    if (!handle && !w32_is_memory_anchor(libname)) {
       const STRTYPE short_libname = NULL;
       if ((short_libname = w32_short_name(env, lib)) != NULL) {
         free((void *)libname);
         libname = short_libname;
         handle = (void *)LOAD_LIBRARY(libname, flags);
+      }
+    }
+    if (!handle && w32_is_memory_anchor(libname)) {
+      char* buf = w32_memory_anchor_error(libname);
+      if (buf != NULL) {
+        throwByName(env, EUnsatisfiedLink, buf);
+        free(buf);
+        free((void *)libname);
+        return A2L(NULL);
       }
     }
 #endif
@@ -3368,6 +3631,24 @@ JNI_OnLoad(JavaVM *jvm, void *UNUSED(reserved)) {
     fprintf(stderr, "JNA: Problems loading callback IDs: %s\n", err);
     result = 0;
   }
+#ifdef HAVE_MEMORYMODULE
+  else {
+    /* Let Java know that in-memory library loading is available, see
+       Native#isInMemoryLibraryLoadingSupported(). Purely informational: if
+       the field cannot be found Java keeps assuming it is unsupported. */
+    jclass cls = (*env)->FindClass(env, "com/sun/jna/Native");
+    if (cls != NULL) {
+      jfieldID fid = (*env)->GetStaticFieldID(env, cls, "inMemoryLibraryLoadingSupported", "Z");
+      if (fid != NULL) {
+        (*env)->SetStaticBooleanField(env, cls, fid, JNI_TRUE);
+      }
+      (*env)->DeleteLocalRef(env, cls);
+    }
+    if ((*env)->ExceptionCheck(env)) {
+      (*env)->ExceptionClear(env);
+    }
+  }
+#endif
   if (!attached) {
     if ((*jvm)->DetachCurrentThread(jvm) != 0) {
       fprintf(stderr, "JNA: could not detach thread on initial load\n");
