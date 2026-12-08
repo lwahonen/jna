@@ -1,12 +1,12 @@
-# Build JNA native bits (jnidispatch.dll) for Windows x86, x64, and aarch64.
+# Build JNA native bits (jnidispatch.dll) for Windows x64 and aarch64.
+# (x86 is obsolete: no users, and MemoryModulePP has no x86 configuration.)
 # Run from the JNA root directory in PowerShell.
 # powershell.exe -noprofile -executionpolicy bypass -file .\buidl_win_natives.ps1
 #
 # Prerequisites:
-#   - Visual Studio with C++ build tools (x86, x64, arm64)
+#   - Visual Studio with C++ build tools (x64, arm64)
 #   - Cygwin with: make, automake, libtool, gcc-g++,
 #     mingw64-x86_64-gcc-g++, mingw64-x86_64-gcc-core,
-#     mingw64-i686-gcc-g++, mingw64-i686-gcc-core
 #   - Apache Ant
 #   - JDK 8 (64-bit)
 
@@ -39,7 +39,6 @@ Write-Host ""
 
 # Architectures: vcvarsall arg, ant os.prefix
 $targets = @(
-    @{ Name = "x86";     VcArch = "x64_x86";  OsPrefix = "win32-x86" },
     @{ Name = "x86_64";  VcArch = "x64";      OsPrefix = "win32-x86-64" },
     @{ Name = "aarch64"; VcArch = "x64_arm64"; OsPrefix = "win32-aarch64" }
 )
