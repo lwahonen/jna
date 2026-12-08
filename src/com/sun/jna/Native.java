@@ -117,6 +117,13 @@ public final class Native implements Version {
     private static Method copyMemoryMethod;
     private static Method freeMemoryMethod;
     private static long arrayByteBaseOffset;
+    /**
+     * Images allocated by {@link #doInMemoryLibrary} that have not been
+     * released yet, by address; keeps {@link #releaseInMemoryLibrary} from
+     * freeing one twice. Initialized up here because loading jnidispatch from
+     * memory, in the static initializer below, is the first thing to use it.
+     */
+    private static final Set<Long> inMemoryLibraryImages = ConcurrentHashMap.newKeySet();
 
     static {
         // JNA used the defaultCharset to determine which encoding to use when
@@ -1105,33 +1112,86 @@ public final class Native implements Version {
                 mappedName = "libjnidispatch.a";
             }
             String libName = "/com/sun/jna/" + Platform.RESOURCE_PREFIX + "/" + mappedName;
-            // Never in-memory: the in-memory loader (MemoryModulePP) is part of
-            // jnidispatch itself, so this one library has to come from a real
-            // file. This is the single place that restricts it; once the JVM can
-            // load jnidispatch from memory, this is the line to change.
-            File lib = extractFromResourcePath(libName, Native.class.getClassLoader(), false);
-            if (lib == null) {
-                throw new UnsatisfiedLinkError("Could not find JNA native support");
+            File lib = null;
+            if (Boolean.getBoolean("jna.inmemorylibraries")) {
+                lib = loadDispatchLibraryFromMemory(libName, mappedName);
             }
+            if (lib == null) {
+                lib = extractFromResourcePath(libName, Native.class.getClassLoader(), false);
+                if (lib == null) {
+                    throw new UnsatisfiedLinkError("Could not find JNA native support");
+                }
 
-            LOG.log(DEBUG_JNA_LOAD_LEVEL, "Trying {0}", lib.getAbsolutePath());
-            System.setProperty("jnidispatch.path", lib.getAbsolutePath());
-            System.load(lib.getAbsolutePath());
-            jnidispatchPath = lib.getAbsolutePath();
-            LOG.log(DEBUG_JNA_LOAD_LEVEL, "Found jnidispatch at {0}", jnidispatchPath);
+                LOG.log(DEBUG_JNA_LOAD_LEVEL, "Trying {0}", lib.getAbsolutePath());
+                System.setProperty("jnidispatch.path", lib.getAbsolutePath());
+                System.load(lib.getAbsolutePath());
+                jnidispatchPath = lib.getAbsolutePath();
+                LOG.log(DEBUG_JNA_LOAD_LEVEL, "Found jnidispatch at {0}", jnidispatchPath);
 
-            // Attempt to delete immediately once jnidispatch is successfully
-            // loaded.  This avoids the complexity of trying to do so on "exit",
-            // which point can vary under different circumstances (native
-            // compilation, dynamically loaded modules, normal application, etc).
-            if (isUnpacked(lib)
-                && !Boolean.getBoolean("jnidispatch.preserve")) {
-                deleteLibrary(lib);
+                // Attempt to delete immediately once jnidispatch is successfully
+                // loaded.  This avoids the complexity of trying to do so on "exit",
+                // which point can vary under different circumstances (native
+                // compilation, dynamically loaded modules, normal application, etc).
+                if (isUnpacked(lib)
+                    && !Boolean.getBoolean("jnidispatch.preserve")) {
+                    deleteLibrary(lib);
+                }
             }
         }
         catch(IOException e) {
             throw new UnsatisfiedLinkError(e.getMessage());
         }
+    }
+
+    /**
+     * Load jnidispatch from memory through {@code System.loadLibraryPointer},
+     * which exists in the in-house JDK only; on any other JVM this returns null
+     * and the caller loads the library from a file. jnidispatch carries the
+     * in-memory loader for every other library, so the JVM's own is the only way
+     * for it to avoid that file. Returns the placeholder the image was read
+     * from, which has been released again: the image is copied when mapped.
+     */
+    private static File loadDispatchLibraryFromMemory(String libName, String mappedName) throws IOException {
+        Method loadLibraryPointer;
+        try {
+            loadLibraryPointer = System.class.getMethod("loadLibraryPointer", long.class, String.class);
+        }
+        catch(NoSuchMethodException e) {
+            LOG.log(DEBUG_JNA_LOAD_LEVEL, "System.loadLibraryPointer not available, loading {0} from a file", mappedName);
+            return null;
+        }
+
+        File lib = extractFromResourcePath(libName, Native.class.getClassLoader(), true, false);
+        if (lib == null) {
+            return null;
+        }
+        long address = inMemoryLibraryAddress(lib);
+        // A name of its own for this copy, as each extracted copy had a path of
+        // its own: the JVM binds a library name to one class loader, and JNA may
+        // well be present in several. It keeps the extension, which is what the
+        // Windows loader expects of a module name.
+        int dot = mappedName.lastIndexOf('.');
+        String base = dot > 0 ? mappedName.substring(0, dot) : mappedName;
+        String ext = dot > 0 ? mappedName.substring(dot) : "";
+        String name = base + "-" + Long.toUnsignedString(address) + ext;
+        try {
+            loadLibraryPointer.invoke(null, address, name);
+        }
+        catch(IllegalAccessException e) {
+            deleteLibrary(lib);
+            throw new UnsatisfiedLinkError("System.loadLibraryPointer is not accessible: " + e);
+        }
+        catch(InvocationTargetException e) {
+            LOG.log(Level.WARNING, "System.loadLibraryPointer failed for {0}, loading it from a file instead: {1}",
+                    new Object[]{mappedName, e.getCause()});
+            deleteLibrary(lib);
+            return null;
+        }
+        LOG.log(DEBUG_JNA_LOAD_LEVEL, "Loaded {0} from memory as {1}", new Object[]{mappedName, name});
+        System.setProperty("jnidispatch.path", lib.getAbsolutePath());
+        jnidispatchPath = lib.getAbsolutePath();
+        deleteLibrary(lib);
+        return lib;
     }
 
     /** Identify temporary files unpacked from classpath jar files. */
@@ -1154,11 +1214,6 @@ public final class Native implements Version {
 
     /** Set from JNI_OnLoad when jnidispatch includes MemoryModulePP. */
     private static boolean inMemoryLibraryLoadingSupported;
-
-    /** Images allocated by {@link #doInMemoryLibrary} that have not been
-     * released yet, by address; keeps {@link #releaseInMemoryLibrary} from
-     * freeing one twice. */
-    private static final Set<Long> inMemoryLibraryImages = ConcurrentHashMap.newKeySet();
 
     /**
      * Whether this build of the JNA native library can load native libraries
@@ -1185,19 +1240,8 @@ public final class Native implements Version {
      * but a placeholder created here, or one already released, is ignored.
      */
     private static void releaseInMemoryLibrary(File file) {
-        if (!isInMemoryLibraryFile(file)) {
-            return;
-        }
-        String name = file.getName().substring(IN_MEMORY_LIBRARY_PREFIX.length());
-        int end = name.indexOf('.');
-        long address;
-        try {
-            address = Long.parseUnsignedLong(end < 0 ? name : name.substring(0, end));
-        }
-        catch (NumberFormatException e) {
-            return;
-        }
-        if (unsafe == null || !inMemoryLibraryImages.remove(address)) {
+        long address = inMemoryLibraryAddress(file);
+        if (address == 0 || unsafe == null || !inMemoryLibraryImages.remove(address)) {
             return;
         }
         try {
@@ -1205,6 +1249,21 @@ public final class Native implements Version {
         }
         catch (Exception e) {
             LOG.log(Level.WARNING, "Failed to release in-memory library image at " + Long.toUnsignedString(address), e);
+        }
+    }
+
+    /** The address an in-memory library placeholder carries, or 0 if it carries none. */
+    static long inMemoryLibraryAddress(File file) {
+        if (!isInMemoryLibraryFile(file)) {
+            return 0;
+        }
+        String name = file.getName().substring(IN_MEMORY_LIBRARY_PREFIX.length());
+        int end = name.indexOf('.');
+        try {
+            return Long.parseUnsignedLong(end < 0 ? name : name.substring(0, end));
+        }
+        catch (NumberFormatException e) {
+            return 0;
         }
     }
 
@@ -1246,13 +1305,22 @@ public final class Native implements Version {
     /**
      * @param inMemory whether to keep the library in native memory instead of
      * writing it to a file, see {@link #doInMemoryLibrary}; ignored unless
-     * {@link #isInMemoryLibraryLoadingSupported()}
+     * {@link #isInMemoryLibraryLoadingSupported()}, which jnidispatch itself
+     * cannot be expected to answer while it is being loaded
      */
     private static File extractFromResourcePath(String name, ClassLoader loader, boolean inMemory) throws IOException {
+        return extractFromResourcePath(name, loader, inMemory, true);
+    }
+
+    /**
+     * @param nativeLoader whether jnidispatch maps the image, as opposed to
+     * {@code System.loadLibraryPointer}; only then is its support required
+     */
+    private static File extractFromResourcePath(String name, ClassLoader loader, boolean inMemory, boolean nativeLoader) throws IOException {
 
         final Level DEBUG = (DEBUG_LOAD
             || (DEBUG_JNA_LOAD && name.contains("jnidispatch"))) ? Level.INFO : Level.FINE;
-        if (inMemory && !inMemoryLibraryLoadingSupported) {
+        if (inMemory && nativeLoader && !inMemoryLibraryLoadingSupported) {
             LOG.log(Level.WARNING, "In-memory library loading was requested (jna.inmemorylibraries), but this "
                                    + "JNA native library does not support it; extracting {0} to disk instead", name);
             inMemory = false;

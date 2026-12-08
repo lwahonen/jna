@@ -163,9 +163,12 @@ public class NativeLibraryInMemoryTest extends TestCase implements Paths {
     public void testUnloadFailureReportedForAnchor() throws Exception {
         if (!Native.isInMemoryLibraryLoadingSupported()) return;
 
-        // An anchor whose address does not point at an image must fail with a
-        // message about the in-memory load, not about a file.
-        File bogus = new File(System.getProperty("java.io.tmpdir"), "INMEMORYANCHOR_64.testlib-jar.dll.txt");
+        // An anchor whose address holds no image must fail with a message about
+        // the in-memory load, not about a file. Readable memory, so that this is
+        // about the error path and not about surviving a bad pointer.
+        Memory junk = new Memory(64);
+        File bogus = new File(System.getProperty("java.io.tmpdir"),
+                               "INMEMORYANCHOR_" + Long.toUnsignedString(Pointer.nativeValue(junk)) + ".testlib-jar.dll.txt");
         try {
             Native.open(bogus.getAbsolutePath(), -1);
             fail("Expected the in-memory load to fail");
