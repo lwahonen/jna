@@ -333,6 +333,12 @@ MEMMOD_CRT=-MT
 else
 MEMMOD_CRT=-MD
 endif
+# Namespace of this copy of MemoryModulePP (see MmpNamespace.h in the
+# submodule). Every copy in a process otherwise finds the others through a
+# shared named section and adopts the first one's state, static linking or not,
+# so a host or plugin shipping a different build would break this one or be
+# broken by it. With a namespace of its own jnidispatch's copy stays private.
+MEMORYMODULE_NAMESPACE?=Jna
 CDEFINES+=-DHAVE_MEMORYMODULE
 endif
 endif
@@ -577,6 +583,7 @@ $(MEMMOD_LIB): $(MEMMOD_SRCS) $(wildcard $(MEMMOD_SRC)/*.h)
 # msvcc.sh wrapper used for the rest of jnidispatch, so no -m64/-marm64 here.
 	cl -nologo -c -MP $(MEMMOD_CRT) -O2 -Oi -Gy -Z7 -W3 -EHsc -GS -sdl -permissive- \
 	  -DNDEBUG -D_LIB -D_MEMORY_MODULE -DUNICODE -D_UNICODE \
+	  -DMMPP_NAMESPACE=$(MEMORYMODULE_NAMESPACE) \
 	  -I$(MEMORYMODULE_DIR) -Fo$(MEMMOD_BUILD)/ $(MEMMOD_SRCS)
 	lib -nologo -OUT:$@ $(MEMMOD_BUILD)/*.obj
 endif
