@@ -400,15 +400,64 @@ extern ULONG NTAPI RtlNtStatusToDosError(LONG Status);
 
 /* NTSTATUS of the most recent in-memory load on this thread. Kept for error
  * reporting, because RtlNtStatusToDosError reduces most of them to a
- * handful of uninformative Win32 errors. */
-static __declspec(thread) LONG memory_load_status = 0;
+ * handful of uninformative Win32 errors.
+ *
+ * This is a TlsAlloc slot and must not become a __declspec(thread) variable:
+ * jnidispatch itself may have been mapped by a loader that does not set up
+ * implicit TLS (the MemoryModule behind a hooked LoadLibrary), and there a
+ * __declspec(thread) access goes through whatever TLS index 0 holds.
+ */
+static volatile LONG memory_load_status_key = (LONG)TLS_OUT_OF_INDEXES;
+
+static DWORD
+w32_memory_load_status_key(void) {
+  LONG key = memory_load_status_key;
+  if (key == (LONG)TLS_OUT_OF_INDEXES) {
+    DWORD fresh = TlsAlloc();
+    if (fresh == TLS_OUT_OF_INDEXES) {
+      return TLS_OUT_OF_INDEXES;
+    }
+    key = InterlockedCompareExchange(&memory_load_status_key, (LONG)fresh,
+                                     (LONG)TLS_OUT_OF_INDEXES);
+    if (key == (LONG)TLS_OUT_OF_INDEXES) {
+      key = (LONG)fresh;
+    }
+    else {
+      TlsFree(fresh);
+    }
+  }
+  return (DWORD)key;
+}
+
+static void
+w32_set_memory_load_status(LONG status) {
+  DWORD key = w32_memory_load_status_key();
+  if (key != TLS_OUT_OF_INDEXES) {
+    TlsSetValue(key, (LPVOID)(LONG_PTR)status);
+  }
+}
+
+static LONG
+w32_get_memory_load_status(void) {
+  DWORD key = w32_memory_load_status_key();
+  DWORD err;
+  LONG status;
+  if (key == TLS_OUT_OF_INDEXES) {
+    return 0;
+  }
+  /* TlsGetValue resets the last error, which the caller still wants */
+  err = GetLastError();
+  status = (LONG)(LONG_PTR)TlsGetValue(key);
+  SetLastError(err);
+  return status;
+}
 
 /* Mirrors LoadLibraryMemoryExW()/FreeLibraryMemory() in LoadDllMemoryApi.cpp */
 static HMODULE
 w32_load_library_memory(PVOID buffer, LPCWSTR base_name, LPCWSTR full_name, DWORD flags) {
   HMODULE handle = NULL;
   LONG status = LdrLoadDllMemoryExW(&handle, NULL, flags, buffer, 0, base_name, full_name);
-  memory_load_status = status;
+  w32_set_memory_load_status(status);
   if (status < 0) {
     SetLastError(RtlNtStatusToDosError(status));
     return NULL;
@@ -564,6 +613,7 @@ static char*
 w32_memory_anchor_error(const wchar_t* name) {
   char* msg;
 #ifdef HAVE_MEMORYMODULE
+  LONG status = w32_get_memory_load_status();
   char* reason = w32_format_error(GET_LAST_ERROR());
   char* module = w32_memory_anchor_module_name(name);
   const char* no_module = "In-memory library";
@@ -572,7 +622,7 @@ w32_memory_anchor_error(const wchar_t* name) {
   if (msg != NULL) {
     snprintf(msg, size, "Failed to load from memory '%s' (NTSTATUS 0x%08lX): %s",
              module ? module : no_module,
-             (unsigned long)(ULONG)memory_load_status,
+             (unsigned long)(ULONG)status,
              reason ? reason : "unknown error");
   }
   free(module);
