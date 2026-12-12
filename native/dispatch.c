@@ -480,9 +480,9 @@ w32_free_library_memory(HMODULE handle) {
  */
 #define MEMORY_MODULE_DIR L"C:\\MemoryModules\\"
 
-/* Handles returned by w32_load_library_memory(); these must be released with
- * LdrUnloadDllMemory rather than FreeLibrary. A module loaded twice is
- * reference counted by MemoryModulePP and appears here once per load.
+/* Handles returned by w32_load_library_memory(), each once. These are not
+ * FreeLibrary's to release, and for now they are not released at all, see
+ * w32_free_library().
  */
 static SRWLOCK memory_modules_lock = SRWLOCK_INIT;
 static HMODULE* memory_modules = NULL;
@@ -541,6 +541,16 @@ w32_load_library(const wchar_t* name, DWORD opts) {
   free(full_name);
 
   AcquireSRWLockExclusive(&memory_modules_lock);
+  {
+    /* Handles are never removed (see w32_free_library), so one entry each */
+    size_t i;
+    for (i = 0; i < memory_modules_count; i++) {
+      if (memory_modules[i] == handle) {
+        ReleaseSRWLockExclusive(&memory_modules_lock);
+        return handle;
+      }
+    }
+  }
   if (memory_modules_count == memory_modules_size) {
     size_t size = memory_modules_size ? memory_modules_size * 2 : 16;
     HMODULE* grown = (HMODULE*)realloc(memory_modules, sizeof(HMODULE) * size);
@@ -559,23 +569,30 @@ w32_load_library(const wchar_t* name, DWORD opts) {
   return handle;
 }
 
-/* Returns non-zero on success, like FreeLibrary */
+/* Returns non-zero on success, like FreeLibrary.
+ *
+ * A library that was loaded from memory is deliberately not unloaded: it
+ * stays mapped until the process exits, and closing it only reports success.
+ * Unloading one while other threads load or call libraries (which is what
+ * JNA's cleaner does to a NativeLibrary nobody references any more) crashed
+ * the process or left a later load of the same library with a dead handle.
+ * Until that is understood, a module that is dropped is leaked instead.
+ */
 static int
 w32_free_library(HMODULE handle) {
   int in_memory = 0;
   size_t i;
 
-  AcquireSRWLockExclusive(&memory_modules_lock);
+  AcquireSRWLockShared(&memory_modules_lock);
   for (i = 0; i < memory_modules_count; i++) {
     if (memory_modules[i] == handle) {
-      memory_modules[i] = memory_modules[--memory_modules_count];
       in_memory = 1;
       break;
     }
   }
-  ReleaseSRWLockExclusive(&memory_modules_lock);
+  ReleaseSRWLockShared(&memory_modules_lock);
 
-  return in_memory ? w32_free_library_memory(handle) : FreeLibrary(handle);
+  return in_memory ? TRUE : FreeLibrary(handle);
 }
 #endif /* HAVE_MEMORYMODULE */
 
