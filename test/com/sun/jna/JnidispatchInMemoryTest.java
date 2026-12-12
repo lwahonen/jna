@@ -28,11 +28,15 @@ import java.io.File;
 import junit.framework.TestCase;
 
 /**
- * jnidispatch itself loaded from memory, which takes a JVM with
- * {@code System.loadLibraryPointer} (the in-house JDK). On any other JVM the
- * property is simply not honoured for jnidispatch, which then comes from a
- * file as before. Runs in its own VM like every test here, so the property
- * set during class initialisation is in effect before Native initializes.
+ * jnidispatch itself loaded from memory, which
+ * {@code jna.inmemorylibraries} asks for unless
+ * {@code jna.inmemorydispatch} says otherwise. What comes of it depends on
+ * the JVM: mapped through {@code System.loadLibraryPointer} where that exists
+ * (the in-house JDK), through the in-memory anchor where {@code LoadLibrary}
+ * is hooked to understand one, and from a file on any other JVM, where the
+ * attempt with the anchor has to fail quietly. Runs in its own VM like every
+ * test here, so the property set during class initialisation is in effect
+ * before Native initializes.
  */
 public class JnidispatchInMemoryTest extends TestCase {
 
@@ -57,15 +61,21 @@ public class JnidispatchInMemoryTest extends TestCase {
         assertNotNull(path);
         File file = new File(path);
 
-        if (!jvmLoadsFromMemory()) {
-            assertFalse("No System.loadLibraryPointer, so jnidispatch should have come from a file: " + path,
-                       Native.isInMemoryLibraryFile(file));
-            return;
+        if (Native.isInMemoryLibraryFile(file)) {
+            assertFalse("Placeholder should be gone once mapped: " + path, file.exists());
         }
-        assertTrue("jnidispatch should have been mapped from memory, not loaded from " + path,
-                   Native.isInMemoryLibraryFile(file));
-        assertFalse("Placeholder should be gone once mapped: " + path, file.exists());
-        // The in-memory loader it carries is still what loads everything else
-        assertTrue(Native.isInMemoryLibraryLoadingSupported());
+        else {
+            assertFalse("System.loadLibraryPointer is there, so jnidispatch should not have come from " + path,
+                        jvmLoadsFromMemory());
+            assertTrue("jnidispatch should have come from this file: " + path, file.exists());
+        }
+        // However it got here, it works, and the in-memory loader it carries
+        // is what loads everything else
+        Memory m = new Memory(8);
+        m.setLong(0, 0x1122334455667788L);
+        assertEquals(0x1122334455667788L, m.getLong(0));
+        if (Platform.isWindows() && Platform.is64Bit()) {
+            assertTrue(Native.isInMemoryLibraryLoadingSupported());
+        }
     }
 }

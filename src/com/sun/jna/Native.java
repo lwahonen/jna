@@ -1113,7 +1113,7 @@ public final class Native implements Version {
             }
             String libName = "/com/sun/jna/" + Platform.RESOURCE_PREFIX + "/" + mappedName;
             File lib = null;
-            if (Boolean.getBoolean("jna.inmemorylibraries")) {
+            if (isInMemoryDispatchRequested()) {
                 lib = loadDispatchLibraryFromMemory(libName, mappedName);
             }
             if (lib == null) {
@@ -1144,26 +1144,44 @@ public final class Native implements Version {
     }
 
     /**
-     * Load jnidispatch from memory through {@code System.loadLibraryPointer},
-     * which exists in the in-house JDK only; on any other JVM this returns null
-     * and the caller loads the library from a file. jnidispatch carries the
-     * in-memory loader for every other library, so the JVM's own is the only way
-     * for it to avoid that file. Returns the placeholder the image was read
-     * from, which has been released again: the image is copied when mapped.
+     * Load jnidispatch from memory. jnidispatch carries the in-memory loader
+     * for every other library, so it cannot load itself that way and depends
+     * on the JVM, which comes in three kinds:
+     * <ul>
+     * <li>with {@code System.loadLibraryPointer} (the current in-house JDK),
+     * which maps the image directly;
+     * <li>with {@code LoadLibrary} hooked to map the image an in-memory anchor
+     * names (what the launcher did before that), reached by handing the
+     * anchor to {@code System.load};
+     * <li>with neither, where the library has to come from a file.
+     * </ul>
+     * Nothing tells the second kind from the third short of trying, so the
+     * anchor is tried on both, and fails on the third.
+     * Returns the placeholder the image was read from, already deleted, or
+     * null if the caller has to load the library from a file.
      */
     private static File loadDispatchLibraryFromMemory(String libName, String mappedName) throws IOException {
-        Method loadLibraryPointer;
+        Method loadLibraryPointer = null;
         try {
             loadLibraryPointer = System.class.getMethod("loadLibraryPointer", long.class, String.class);
         }
         catch(NoSuchMethodException e) {
-            LOG.log(DEBUG_JNA_LOAD_LEVEL, "System.loadLibraryPointer not available, loading {0} from a file", mappedName);
-            return null;
+            if (!Platform.isWindows()) {
+                LOG.log(DEBUG_JNA_LOAD_LEVEL, "System.loadLibraryPointer not available, loading {0} from a file", mappedName);
+                return null;
+            }
         }
 
         File lib = extractFromResourcePath(libName, Native.class.getClassLoader(), true, false);
         if (lib == null) {
             return null;
+        }
+        if (!isInMemoryLibraryFile(lib)) {
+            // Extraction settled on a real file after all (jna.permanentextract)
+            return null;
+        }
+        if (loadLibraryPointer == null) {
+            return loadDispatchLibraryFromAnchor(lib, mappedName);
         }
         long address = inMemoryLibraryAddress(lib);
         // A name of its own for this copy, as each extracted copy had a path of
@@ -1190,6 +1208,55 @@ public final class Native implements Version {
         LOG.log(DEBUG_JNA_LOAD_LEVEL, "Loaded {0} from memory as {1}", new Object[]{mappedName, name});
         System.setProperty("jnidispatch.path", lib.getAbsolutePath());
         jnidispatchPath = lib.getAbsolutePath();
+        deleteLibrary(lib);
+        return lib;
+    }
+
+    /**
+     * Whether jnidispatch itself is to come from memory, which is a separate
+     * matter from the libraries JNA opens: those jnidispatch maps itself, on
+     * any JVM, while for itself it depends on what the JVM can do.
+     * <code>jna.inmemorydispatch</code> decides. Left unset it follows
+     * <code>jna.inmemorylibraries</code> (and the older
+     * <code>jna.alwaysinmemory</code>), because that one property is all the
+     * launchers already deployed set, and they set it once they have hooked
+     * {@code LoadLibrary}. Set to false it keeps jnidispatch in a file and
+     * spares the attempts, for a JVM known to map nothing from memory.
+     */
+    private static boolean isInMemoryDispatchRequested() {
+        String dispatch = System.getProperty("jna.inmemorydispatch");
+        if (dispatch != null) {
+            return Boolean.parseBoolean(dispatch);
+        }
+        return Boolean.getBoolean("jna.inmemorylibraries") || Boolean.getBoolean("jna.alwaysinmemory");
+    }
+
+    /**
+     * Load jnidispatch by handing its in-memory anchor to {@code System.load},
+     * for a JVM whose {@code LoadLibrary} is hooked to map the image the
+     * anchor names. Anywhere else the load fails on the placeholder, an empty
+     * file, and null is returned for the caller to use a real file instead.
+     */
+    private static File loadDispatchLibraryFromAnchor(File lib, String mappedName) {
+        String path = lib.getAbsolutePath();
+        try {
+            LOG.log(DEBUG_JNA_LOAD_LEVEL, "Trying {0} through its in-memory anchor {1}", new Object[]{mappedName, path});
+            System.setProperty("jnidispatch.path", path);
+            System.load(path);
+        }
+        catch(UnsatisfiedLinkError e) {
+            LOG.log(DEBUG_JNA_LOAD_LEVEL, "In-memory anchor not understood by this JVM, loading {0} from a file instead: {1}",
+                    new Object[]{mappedName, e.getMessage()});
+            deleteLibrary(lib);
+            return null;
+        }
+        jnidispatchPath = path;
+        LOG.log(DEBUG_JNA_LOAD_LEVEL, "Loaded {0} from memory through its in-memory anchor", mappedName);
+        // Unlike jnidispatch's own loader and System.loadLibraryPointer, the
+        // hook is not known to copy the image, and JNA never released one it
+        // had handed to the hook. So the image stays, once per JNA copy, and
+        // only the placeholder goes.
+        inMemoryLibraryImages.remove(inMemoryLibraryAddress(lib));
         deleteLibrary(lib);
         return lib;
     }
@@ -1221,8 +1288,10 @@ public final class Native implements Version {
      * property <code>jna.inmemorylibraries</code> asks for. True for the
      * Windows x64 and arm64 builds of jnidispatch, which include
      * MemoryModulePP; false everywhere else, in which case the property is
-     * ignored and libraries are extracted to disk. The JNA native library
-     * itself always has to be loaded from a file.
+     * ignored and libraries are extracted to disk. This does not depend on
+     * the JVM, nor on how the JNA native library itself was loaded: that one
+     * comes from a file unless the JVM can map it from memory, see
+     * <code>jna.inmemorydispatch</code>.
      */
     public static boolean isInMemoryLibraryLoadingSupported() {
         return inMemoryLibraryLoadingSupported;
