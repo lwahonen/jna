@@ -34,3 +34,4 @@ pom-jna-platform.xml.asc
 /nbproject/private/
 /native/.ccls-cache/
 /contrib/ntservice/nbproject/private/
+dist/
