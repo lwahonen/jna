@@ -63,7 +63,11 @@ public class JnidispatchAnchorTest extends TestCase {
         else {
             assertFalse("System.loadLibraryPointer is there, so jnidispatch should not have come from " + path,
                         jvmLoadsFromMemory());
-            assertTrue("jnidispatch should have come from this file: " + path, file.exists());
+            // Only Windows keeps the file: it cannot delete a library that is
+            // loaded, while everywhere else JNA removes it right after the load
+            if (Platform.isWindows()) {
+                assertTrue("jnidispatch should have come from this file: " + path, file.exists());
+            }
         }
     }
 
