@@ -393,6 +393,7 @@ extern LONG NTAPI LdrLoadDllMemoryExW(HMODULE* BaseAddress, PVOID* LdrEntry,
                                       size_t Reserved, LPCWSTR DllName,
                                       LPCWSTR DllFullName);
 extern LONG NTAPI LdrUnloadDllMemory(HMODULE BaseAddress);
+extern LONG NTAPI LdrReferenceDllMemory(HMODULE BaseAddress);
 extern ULONG NTAPI RtlNtStatusToDosError(LONG Status);
 /* LOAD_FLAGS_* from Loader.h */
 #define LOAD_FLAGS_USE_DLL_NAME               0x00040000
@@ -480,17 +481,80 @@ w32_free_library_memory(HMODULE handle) {
  */
 #define MEMORY_MODULE_DIR L"C:\\MemoryModules\\"
 
-/* Handles returned by w32_load_library_memory(), each once. These are not
- * FreeLibrary's to release, and for now they are not released at all, see
- * w32_free_library().
+/* The modules loaded from memory that JNA holds references on, with the
+ * number of references on each. Every one is a reference MemoryModulePP
+ * counts too, to be given back with LdrUnloadDllMemory rather than
+ * FreeLibrary. They come about in two ways:
+ *
+ *   - a load through w32_load_library_memory()
+ *   - a load by name, through LoadLibraryEx. A module loaded from memory is
+ *     registered with the Windows loader under its name, so LoadLibraryEx
+ *     finds it, which is how NativeLibrary comes by one whenever it tries the
+ *     plain library name before the embedded copy. The Windows loader does
+ *     not count references on such a module, so without a reference of its
+ *     own this user is left with a handle to a module that is unmapped as
+ *     soon as the users that loaded it from memory are gone.
+ *     LdrReferenceDllMemory takes that reference.
  */
+typedef struct _memory_module {
+  HMODULE handle;
+  unsigned references;
+} memory_module;
+
 static SRWLOCK memory_modules_lock = SRWLOCK_INIT;
-static HMODULE* memory_modules = NULL;
+static memory_module* memory_modules = NULL;
 static size_t memory_modules_count = 0;
 static size_t memory_modules_size = 0;
 
+/* Loads hold this shared, unloads of a module in memory hold it exclusively:
+ * between LoadLibraryEx returning a module and LdrReferenceDllMemory taking
+ * the reference on it, and between a reference being taken and being listed,
+ * no reference may be given back.
+ */
+static SRWLOCK memory_unload_gate = SRWLOCK_INIT;
+
+/* Call with memory_modules_lock held */
+static memory_module*
+w32_find_memory_module(HMODULE handle) {
+  size_t i;
+  for (i = 0; i < memory_modules_count; i++) {
+    if (memory_modules[i].handle == handle) {
+      return &memory_modules[i];
+    }
+  }
+  return NULL;
+}
+
+/* Counts one more reference on a module; zero if out of memory */
+static int
+w32_list_memory_module(HMODULE handle) {
+  memory_module* module;
+
+  AcquireSRWLockExclusive(&memory_modules_lock);
+  module = w32_find_memory_module(handle);
+  if (module == NULL) {
+    if (memory_modules_count == memory_modules_size) {
+      size_t size = memory_modules_size ? memory_modules_size * 2 : 16;
+      memory_module* grown = (memory_module*)realloc(memory_modules, sizeof(memory_module) * size);
+      if (grown == NULL) {
+        ReleaseSRWLockExclusive(&memory_modules_lock);
+        return 0;
+      }
+      memory_modules = grown;
+      memory_modules_size = size;
+    }
+    module = &memory_modules[memory_modules_count++];
+    module->handle = handle;
+    module->references = 0;
+  }
+  module->references++;
+  ReleaseSRWLockExclusive(&memory_modules_lock);
+  return 1;
+}
+
+/* Call with memory_unload_gate held shared */
 static HMODULE
-w32_load_library(const wchar_t* name, DWORD opts) {
+w32_load_library_gated(const wchar_t* name, DWORD opts) {
   const wchar_t* anchor = w32_find_memory_anchor(name);
   wchar_t* end = NULL;
   wchar_t* full_name = NULL;
@@ -500,7 +564,24 @@ w32_load_library(const wchar_t* name, DWORD opts) {
   HMODULE handle;
 
   if (anchor == NULL) {
-    return LoadLibraryExW(name, NULL, opts);
+    DWORD err;
+    handle = LoadLibraryExW(name, NULL, opts);
+    if (handle == NULL) {
+      return NULL;
+    }
+    err = GetLastError();
+    if (LdrReferenceDllMemory(handle) < 0) {
+      /* an ordinary module, which FreeLibrary releases */
+      SetLastError(err);
+      return handle;
+    }
+    if (!w32_list_memory_module(handle)) {
+      w32_free_library_memory(handle);
+      SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+      return NULL;
+    }
+    SetLastError(err);
+    return handle;
   }
 
   /* Neither 0 nor _UI64_MAX (what an overflow yields) can be an image buffer
@@ -540,59 +621,56 @@ w32_load_library(const wchar_t* name, DWORD opts) {
   }
   free(full_name);
 
-  AcquireSRWLockExclusive(&memory_modules_lock);
-  {
-    /* Handles are never removed (see w32_free_library), so one entry each */
-    size_t i;
-    for (i = 0; i < memory_modules_count; i++) {
-      if (memory_modules[i] == handle) {
-        ReleaseSRWLockExclusive(&memory_modules_lock);
-        return handle;
-      }
-    }
+  if (!w32_list_memory_module(handle)) {
+    w32_free_library_memory(handle);
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return NULL;
   }
-  if (memory_modules_count == memory_modules_size) {
-    size_t size = memory_modules_size ? memory_modules_size * 2 : 16;
-    HMODULE* grown = (HMODULE*)realloc(memory_modules, sizeof(HMODULE) * size);
-    if (grown == NULL) {
-      ReleaseSRWLockExclusive(&memory_modules_lock);
-      w32_free_library_memory(handle);
-      SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-      return NULL;
-    }
-    memory_modules = grown;
-    memory_modules_size = size;
-  }
-  memory_modules[memory_modules_count++] = handle;
-  ReleaseSRWLockExclusive(&memory_modules_lock);
 
   return handle;
 }
 
-/* Returns non-zero on success, like FreeLibrary.
- *
- * A library that was loaded from memory is deliberately not unloaded: it
- * stays mapped until the process exits, and closing it only reports success.
- * Unloading one while other threads load or call libraries (which is what
- * JNA's cleaner does to a NativeLibrary nobody references any more) crashed
- * the process or left a later load of the same library with a dead handle.
- * Until that is understood, a module that is dropped is leaked instead.
- */
+static HMODULE
+w32_load_library(const wchar_t* name, DWORD opts) {
+  HMODULE handle;
+  DWORD err;
+
+  AcquireSRWLockShared(&memory_unload_gate);
+  handle = w32_load_library_gated(name, opts);
+  err = GetLastError();
+  ReleaseSRWLockShared(&memory_unload_gate);
+  SetLastError(err);
+  return handle;
+}
+
+/* Returns non-zero on success, like FreeLibrary */
 static int
 w32_free_library(HMODULE handle) {
+  memory_module* module;
   int in_memory = 0;
-  size_t i;
+  int result;
+  DWORD err;
 
-  AcquireSRWLockShared(&memory_modules_lock);
-  for (i = 0; i < memory_modules_count; i++) {
-    if (memory_modules[i] == handle) {
-      in_memory = 1;
-      break;
+  AcquireSRWLockExclusive(&memory_unload_gate);
+  AcquireSRWLockExclusive(&memory_modules_lock);
+  module = w32_find_memory_module(handle);
+  if (module != NULL) {
+    in_memory = 1;
+    if (--module->references == 0) {
+      *module = memory_modules[--memory_modules_count];
     }
   }
-  ReleaseSRWLockShared(&memory_modules_lock);
+  ReleaseSRWLockExclusive(&memory_modules_lock);
 
-  return in_memory ? TRUE : FreeLibrary(handle);
+  if (!in_memory) {
+    ReleaseSRWLockExclusive(&memory_unload_gate);
+    return FreeLibrary(handle);
+  }
+  result = w32_free_library_memory(handle);
+  err = GetLastError();
+  ReleaseSRWLockExclusive(&memory_unload_gate);
+  SetLastError(err);
+  return result;
 }
 #endif /* HAVE_MEMORYMODULE */
 
